@@ -3,7 +3,7 @@
 **Validation-grade market and credit risk engine**
 
 ![Python](https://img.shields.io/badge/Python-3.11%2B-blue)
-![License](https://img.shields.io/badge/License-MIT-green)
+[![License](https://img.shields.io/badge/License-See_LICENSE-blue)](LICENSE)
 ![Tests](https://img.shields.io/badge/tests-129-brightgreen)
 
 ---
