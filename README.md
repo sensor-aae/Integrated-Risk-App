@@ -1,5 +1,9 @@
 # Integrated Risk App
 
+## License and commercial use
+
+The [license](LICENSE) allows personal, educational, and non-commercial use under its terms. Commercial use requires prior express written permission from Amanda Achiangia.
+
 **Validation-grade market and credit risk engine**
 
 ![Python](https://img.shields.io/badge/Python-3.11%2B-blue)
