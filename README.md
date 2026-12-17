@@ -2,7 +2,7 @@
 
 ## License and commercial use
 
-The [license](LICENSE) allows personal, educational, and non-commercial use under its terms. Commercial use requires prior express written permission from Amanda Achiangia.
+The [license](LICENSE) permits personal or educational use, copying, and modification for non-commercial purposes. Commercial use, redistribution, and incorporation into proprietary software require prior express written permission from Amanda Achiangia.
 
 **Validation-grade market and credit risk engine**
 
