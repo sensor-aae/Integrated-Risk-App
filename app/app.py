@@ -13,8 +13,11 @@ If a calculation is needed and does not exist, it goes in `risklib/` — not her
 which is exactly the drift this rule exists to prevent.)
 """
 
+from datetime import date, datetime
+import os
 from pathlib import Path
 import sys
+from zoneinfo import ZoneInfo
 
 # The repo root must be on the path before risklib can be imported, so the
 # imports below deliberately sit after this line (flake8 E402).
@@ -47,6 +50,14 @@ from risklib.market import (  # noqa: E402
     var_parametric_normal_parts,
 )
 
+from risklib.market_data import (  # noqa: E402
+    DEMO_BOND,
+    YAHOO_TICKERS,
+    demo_prices,
+    download_yahoo_prices,
+    yahoo_returns,
+)
+
 METHOD_LABELS = {
     "Historical Simulation": "historical",
     "Parametric (Normal)": "parametric",
@@ -54,7 +65,9 @@ METHOD_LABELS = {
     "Filtered Historical (GARCH)": "fhs",
 }
 
-RATE_SENSITIVE_HINT = ("TLT", "IEF", "AGG", "BND", "EDV", "ZROZ", "SHY", "TIP", "LQD", "HYG")
+RATE_SENSITIVE_HINT = (
+    "TLT", "IEF", "AGG", "BND", "EDV", "ZROZ", "SHY", "TIP", "LQD", "HYG", DEMO_BOND,
+)
 
 
 # ===========================================================================
@@ -76,6 +89,17 @@ def cached_load(file_bytes: bytes, ret_method: str, date_col: str):
     prices = load_prices(io.BytesIO(file_bytes), date_col=(date_col or None))
     returns = to_returns(prices, method=ret_method)
     return prices, returns
+
+
+@st.cache_data(show_spinner=False)
+def cached_demo(ret_method: str):
+    prices = demo_prices()
+    return prices, to_returns(prices, method=ret_method)
+
+
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=32)
+def cached_yahoo(tickers: tuple[str, ...], years: int, end: date):
+    return download_yahoo_prices(tickers, years, end)
 
 
 @st.cache_data(show_spinner=False)
@@ -186,23 +210,58 @@ bt_window = int(st.sidebar.number_input("Rolling window (days)", 50, 1000, 250, 
 # ===========================================================================
 
 st.markdown("### Market data")
-st.caption("Upload a prices CSV: a date column plus one column per instrument.")
-file = st.file_uploader("Prices CSV", type=["csv"], key="prices_csv")
-date_col = st.text_input("Date column name (optional)", value="")
+sources = ["Demo portfolio", "Upload CSV"]
+if os.environ.get("RISK_APP_ENABLE_YAHOO") == "1":
+    sources.append("Yahoo Finance")
+source = st.radio("Price source", sources, horizontal=True)
 
 has_market = False
 prices = returns = weights = None
 summary = None
 
-if file is not None:
-    try:
-        prices, returns = cached_load(file.read(), ret_method, date_col)
-        has_market = True
-    except Exception as exc:
-        st.error(f"Could not load market data: {exc}")
+if source == "Demo portfolio":
+    st.caption("Simulated daily prices for two equities and a Treasury ETF. "
+               "The same sample is available on every visit.")
+    prices, returns = cached_demo(ret_method)
+    has_market = True
+elif source == "Upload CSV":
+    st.caption("Upload a prices CSV with a date column and one column per instrument.")
+    file = st.file_uploader("Prices CSV", type=["csv"], key="prices_csv")
+    date_col = st.text_input("Date column name (optional)", value="")
+    if file is not None:
+        try:
+            prices, returns = cached_load(file.getvalue(), ret_method, date_col)
+            has_market = True
+        except Exception as exc:
+            st.error(f"Could not load market data: {exc}")
+    else:
+        st.info("The credit risk section is available without market prices.")
 else:
-    st.info("No market CSV uploaded. The **Credit — Expected Loss** section below "
-            "works independently and needs no price data.")
+    st.caption("Yahoo Finance · daily USD closes adjusted for splits and dividends. "
+               "History is fetched through the prior U.S. market date.")
+    with st.form("yahoo_prices"):
+        tickers = st.multiselect("U.S. stocks and ETFs", YAHOO_TICKERS, default=["AAPL", "MSFT", "TLT"])
+        years = st.selectbox("Years of daily history", [5, 2])
+        submitted = st.form_submit_button("Load prices")
+
+    if submitted:
+        st.session_state.pop("yahoo_prices_loaded", None)
+        today = datetime.now(ZoneInfo("America/New_York")).date()
+        try:
+            with st.spinner("Fetching adjusted closes…"):
+                st.session_state["yahoo_prices_loaded"] = cached_yahoo(tuple(tickers), years, today)
+        except ValueError as exc:
+            st.error(f"Could not load prices: {exc} Select Demo portfolio to continue with sample data.")
+
+    prices = st.session_state.get("yahoo_prices_loaded")
+    if prices is not None:
+        try:
+            returns = yahoo_returns(prices, ret_method)
+            has_market = True
+            st.caption(f"Portfolio data through {returns.index.max():%Y-%m-%d} "
+                       f"· {', '.join(returns.columns)}")
+        except ValueError as exc:
+            st.error(f"Could not calculate returns: {exc}")
 
 if has_market:
     st.subheader("Preview")
@@ -601,7 +660,7 @@ if has_market:
         for i, c in enumerate(tickers):
             with cols[i % len(cols)]:
                 dur_inputs[c] = st.number_input(f"{c} duration", 0.0, 40.0,
-                                                float(DEFAULT_DURATIONS.get(c, 0.0)),
+                                                float(DEFAULT_DURATIONS.get(c, 15.0 if c == DEMO_BOND else 0.0)),
                                                 step=0.5, key=f"dur_{c}")
         if st.button("Run rate shock"):
             res = scenario_rates_bp(returns, weights, durations=dur_inputs,
