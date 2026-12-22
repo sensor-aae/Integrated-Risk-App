@@ -1,4 +1,4 @@
-"""Regression coverage for ingesting daily closes without a network call."""
+"""Regression tests for the holdings workflow without using the network."""
 
 from datetime import date
 import sys
@@ -9,30 +9,60 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pandas as pd
 
-from risklib.market_data import download_yahoo_prices, yahoo_returns
+from risklib.market_data import (
+    historical_valuation,
+    latest_yahoo_quotes,
+    search_yahoo_tickers,
+    value_holdings,
+    yahoo_portfolio_history,
+    yahoo_returns,
+)
 
 
-class YahooPricesTests(TestCase):
-    def test_download_preserves_selection_order_and_excludes_current_bar(self):
+class MarketDataTests(TestCase):
+    def test_search_filters_to_us_stocks_and_etfs(self):
+        results = [
+            {"symbol": "AAPL", "longname": "Apple", "exchange": "NMS", "quoteType": "EQUITY"},
+            {"symbol": "TLT", "longname": "Treasury ETF", "exchange": "PCX", "quoteType": "ETF"},
+            {"symbol": "AAPL.MX", "exchange": "MEX", "quoteType": "EQUITY"},
+            {"symbol": "^GSPC", "exchange": "NYQ", "quoteType": "INDEX"},
+        ]
+        search = Mock(return_value=SimpleNamespace(quotes=results))
+        with patch.dict(sys.modules, {"yfinance": SimpleNamespace(Search=search)}):
+            matches = search_yahoo_tickers("Apple")
+        self.assertEqual(list(matches), ["AAPL", "TLT"])
+        self.assertIn("Apple", matches["AAPL"])
+        self.assertEqual(search.call_args.args, ("Apple",))
+
+    def test_quote_uses_provider_price_and_timestamp(self):
+        quote = {"regularMarketPrice": 200, "regularMarketTime": 1_800_000_000,
+                 "currency": "USD", "exchangeName": "NMS", "instrumentType": "EQUITY"}
+        ticker = Mock()
+        ticker.get_history_metadata.return_value = quote
+        with patch.dict(sys.modules, {"yfinance": SimpleNamespace(Ticker=Mock(return_value=ticker))}):
+            prices = latest_yahoo_quotes(("AAPL",))
+            self.assertEqual(prices.at["AAPL", "Price"], 200)
+            self.assertEqual(prices.at["AAPL", "Quote time"], pd.to_datetime(1_800_000_000, unit="s", utc=True))
+            quote["currency"] = "CAD"
+            with self.assertRaisesRegex(ValueError, "outside"):
+                latest_yahoo_quotes(("AAPL",))
+
+    def test_history_preserves_selection_order_and_excludes_later_prices(self):
         dates = pd.DatetimeIndex(["2026-12-17", "2026-12-18", "2026-12-21"])
-        columns = pd.MultiIndex.from_tuples([("Open", "AAPL"), ("Close", "AAPL"), ("Close", "TLT")])
-        history = pd.DataFrame([[98, 100, 50], [99, 101, 49], [97, 98, 54]], index=dates, columns=columns)
+        columns = pd.MultiIndex.from_product([["Close", "Adj Close"], ["AAPL", "TLT"]])
+        history = pd.DataFrame(
+            [[100, 50, 99, 49], [102, 48, 101, 47], [105, 49, 104, 48]], index=dates, columns=columns,
+        )
         download = Mock(return_value=history)
         with patch.dict(sys.modules, {"yfinance": SimpleNamespace(download=download)}):
-            prices = download_yahoo_prices(("TLT", "AAPL"), 2, date(2026, 12, 21))
-
-        self.assertEqual(list(prices.columns), ["TLT", "AAPL"])
-        pd.testing.assert_index_equal(prices.index, dates[:2])
-        self.assertEqual(prices.iloc[0].tolist(), [50, 100])
-        self.assertTrue(download.call_args.kwargs["auto_adjust"])
+            closes, adjusted = yahoo_portfolio_history(("TLT", "AAPL"), date(2026, 12, 17), date(2026, 12, 20))
+            with self.assertRaisesRegex(ValueError, "MSFT"):
+                yahoo_portfolio_history(("MSFT", "AAPL"), date(2026, 12, 17), date(2026, 12, 20))
+        self.assertEqual(list(closes.columns), ["TLT", "AAPL"])
+        pd.testing.assert_index_equal(closes.index, dates[:2])
+        self.assertEqual(closes.iloc[0].tolist(), [50, 100])
+        self.assertEqual(adjusted.iloc[0].tolist(), [49, 99])
         self.assertEqual(download.call_args.kwargs["end"], "2026-12-21")
-
-    def test_download_rejects_partial_provider_response(self):
-        columns = pd.MultiIndex.from_tuples([("Close", "AAPL")])
-        history = pd.DataFrame([100, 102], index=pd.date_range("2026-12-17", periods=2), columns=columns)
-        with patch.dict(sys.modules, {"yfinance": SimpleNamespace(download=Mock(return_value=history))}):
-            with self.assertRaisesRegex(ValueError, "TLT"):
-                download_yahoo_prices(("AAPL", "TLT"), 2, date(2026, 12, 21))
 
     def test_missing_close_does_not_create_zero_or_multiday_returns(self):
         dates = pd.bdate_range("2026-12-07", periods=5)
@@ -45,3 +75,25 @@ class YahooPricesTests(TestCase):
                 daily = yahoo_returns(prices, method)
                 pd.testing.assert_index_equal(daily.index, dates[[1, 4]])
                 self.assertAlmostEqual(daily.iloc[0]["AAPL"], expected)
+
+    def test_value_uses_share_counts_in_holdings_order(self):
+        prices = pd.DataFrame({"Price": [80, 200]}, index=["TLT", "AAPL"])
+        positions = value_holdings({"AAPL": 10.5, "TLT": 25}, prices)
+        self.assertEqual(positions.index.tolist(), ["AAPL", "TLT"])
+        self.assertEqual(positions["Value"].tolist(), [2100, 2000])
+        self.assertAlmostEqual(positions.at["AAPL", "Weight"], 2100 / 4100)
+        with self.assertRaisesRegex(ValueError, "every holding"):
+            value_holdings({"AAPL": 10, "MSFT": 2}, prices)
+
+    def test_historical_valuation_uses_last_common_close_and_no_future_data(self):
+        dates = pd.bdate_range("2026-12-16", periods=4)
+        closes = pd.DataFrame({"AAPL": [150, 155, 160, 200], "TLT": [78, 79, 80, 90]}, index=dates)
+        adjusted = closes * 0.95
+        as_of = date(2026, 12, 20)
+        valuation_date, positions, returns = historical_valuation(
+            {"AAPL": 10, "TLT": 25}, closes, adjusted, as_of, "simple",
+        )
+        self.assertEqual(valuation_date, dates[2])
+        self.assertEqual(returns.index.max(), dates[2])
+        self.assertEqual(positions["Value"].tolist(), [1600, 2000])
+        self.assertAlmostEqual(positions.at["AAPL", "Weight"], 1600 / 3600)

@@ -13,10 +13,10 @@ __pycache__/
 # OS/editor
 .DS_Store
 
-# Data: keep only demo CSVs
+# Data: keep the frozen validation inputs
 data/*
-!data/market_data.csv
-!data/credit_example.csv
+!data/validation_prices.json
+!data/validation_credit.json
 *.egg-info/
 
 # Build artifacts
