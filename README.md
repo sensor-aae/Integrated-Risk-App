@@ -80,12 +80,16 @@ The app includes three market-risk workflows:
 - **Upload CSV.** Supply your own daily prices or credit exposures. The app
   reads uploads directly and does not need a bundled CSV.
 
-The standard installation includes `yfinance`, and **Build a portfolio**
-searches Yahoo Finance by default. Set `RISK_APP_ENABLE_YAHOO=0` before
+Set the server-side environment variable `TWELVE_DATA_API_KEY` to use Twelve
+Data for search, quotes and daily history. In Codespaces, set it as a Codespaces
+secret or export it from a private terminal before starting Streamlit. On
+Render, set it in the web service environment. Keep the key out of GitHub files.
+Without a Twelve Data key, **Build a portfolio** searches Yahoo Finance. Set `RISK_APP_ENABLE_YAHOO=0` before
 starting Streamlit to disable Yahoo Finance access on an instance. Daily
 history ends on the previous U.S. market date, and regular-session quotes
 may be delayed. A shared or public deployment needs market-data permission
-covering its use and display. See [Yahoo Finance's data terms](https://ranaroussi.github.io/yfinance/).
+covering its use and display. See [Twelve Data's business plans](https://twelvedata.com/pricing-business)
+or [Yahoo Finance's data terms](https://ranaroussi.github.io/yfinance/).
 
 To reproduce every published number:
 

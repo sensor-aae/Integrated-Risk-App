@@ -50,6 +50,7 @@ from risklib.market import (  # noqa: E402
     var_parametric_normal_parts,
 )
 
+from risklib import twelve_data
 from risklib.market_data import (  # noqa: E402
     DEMO_BOND,
     demo_credit_exposures,
@@ -148,21 +149,35 @@ def cached_corr(returns: pd.DataFrame, lookback: int) -> pd.DataFrame:
 
 
 @st.cache_data(show_spinner=False, ttl=300, max_entries=64)
-def cached_ticker_search(query: str):
-    return search_yahoo_tickers(query)
+def cached_ticker_search(query: str, provider: str):
+    if provider == "Twelve Data":
+        return twelve_data.search_tickers(query)
+    return {symbol: (label, "") for symbol, label in search_yahoo_tickers(query).items()}
 
 
 @st.cache_data(show_spinner=False, ttl=60, max_entries=64)
-def cached_quotes(tickers: tuple[str, ...]):
-    return latest_yahoo_quotes(tickers)
+def cached_quotes(listings: tuple[tuple[str, str], ...], provider: str):
+    if provider == "Twelve Data":
+        return twelve_data.latest_quotes(listings)
+    return latest_yahoo_quotes(tuple(symbol for symbol, _ in listings))
 
 
 @st.cache_data(show_spinner=False, ttl=3600, max_entries=64)
-def cached_history(tickers: tuple[str, ...], start: date, end: date):
+def cached_yahoo_history(tickers: tuple[str, ...], start: date, end: date):
     return yahoo_portfolio_history(tickers, start, end)
 
 
-def holdings_inputs():
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=64)
+def cached_daily_closes(
+    listings: tuple[tuple[str, str], ...], start: date, end: date, provider: str, adjustment: str,
+):
+    if provider == "Twelve Data":
+        return twelve_data.daily_closes(listings, start, end, adjustment)
+    closes, adjusted = cached_yahoo_history(tuple(symbol for symbol, _ in listings), start, end)
+    return closes if adjustment == "splits" else adjusted
+
+
+def holdings_inputs(provider: str):
     """Collect a searchable list of long positions and a market-data request."""
     st.caption("Search U.S. stocks and ETFs. Position values and risk amounts use USD.")
     with st.form("ticker_search"):
@@ -171,18 +186,19 @@ def holdings_inputs():
     if search:
         st.session_state["ticker_results"] = {}
         try:
-            with st.spinner("Searching Yahoo Finance…"):
-                st.session_state["ticker_results"] = cached_ticker_search(query.strip())
+            with st.spinner(f"Searching {provider}…"):
+                st.session_state["ticker_results"] = cached_ticker_search(query.strip(), provider)
             if not st.session_state["ticker_results"]:
                 st.info("No matching U.S. stocks or ETFs. Try a different name or symbol.")
         except ValueError as exc:
             st.error(str(exc))
 
     holdings = st.session_state.setdefault("holdings", {})
+    exchanges = st.session_state.setdefault("holding_exchanges", {})
     matches = st.session_state.get("ticker_results", {})
     if matches:
         with st.form("add_holding"):
-            ticker = st.selectbox("Choose a ticker", list(matches), format_func=matches.__getitem__)
+            ticker = st.selectbox("Choose a ticker", list(matches), format_func=lambda symbol: matches[symbol][0])
             shares = st.number_input("Shares to add", min_value=0.0001, value=1.0,
                                      step=1.0, format="%.4f")
             add = st.form_submit_button("Add holding")
@@ -193,6 +209,7 @@ def holdings_inputs():
                 st.info("This demo supports up to 10 holdings.")
             else:
                 holdings[ticker] = shares
+                exchanges[ticker] = matches[ticker][1]
                 st.session_state.pop(f"shares_{ticker}", None)
 
     with st.form("holdings_risk"):
@@ -220,11 +237,11 @@ def holdings_inputs():
     start = (pd.Timestamp(end) - pd.DateOffset(months=months)).date()
     try:
         with st.spinner("Loading quotes and daily prices…"):
-            tickers = tuple(selected)
-            quotes = cached_quotes(tickers)
-            _, adjusted = cached_history(tickers, start, end)
+            listings = tuple((symbol, exchanges.get(symbol, "")) for symbol in selected)
+            quotes = cached_quotes(listings, provider)
+            adjusted = cached_daily_closes(listings, start, end, provider, "all")
             positions = value_holdings(selected, quotes)
-        st.session_state["holdings_snapshot"] = (selected, months, today, positions, adjusted)
+        st.session_state["holdings_snapshot"] = (selected, months, today, positions, adjusted, listings, provider)
     except ValueError as exc:
         st.session_state["holdings_error"] = str(exc)
     if len(selected) != len(holdings):
@@ -232,7 +249,7 @@ def holdings_inputs():
 
 
 def show_historical_comparison(snapshot, ret_method: str, config: dict, current: dict):
-    shares, months, today, positions, _ = snapshot
+    shares, months, today, positions, _, listings, provider = snapshot
     if not st.checkbox("Compare with an earlier date"):
         return
 
@@ -242,7 +259,8 @@ def show_historical_comparison(snapshot, ret_method: str, config: dict, current:
                         max_value=today - timedelta(days=1))
     start = (pd.Timestamp(end) - pd.DateOffset(months=months)).date()
     try:
-        raw, adjusted = cached_history(tuple(shares), start, end)
+        raw = cached_daily_closes(listings, start, end, provider, "splits")
+        adjusted = cached_daily_closes(listings, start, end, provider, "all")
         valuation_date, past_positions, past_returns = historical_valuation(
             shares, raw, adjusted, end, ret_method,
         )
@@ -291,8 +309,13 @@ st.caption("Market and credit risk measurement, validation and stress testing. "
            "All calculations are performed by `risklib`; this interface only displays them.")
 
 sources = ["Build a portfolio", "Demo portfolio", "Upload CSV"]
-yahoo_enabled = os.environ.get("RISK_APP_ENABLE_YAHOO", "1") == "1"
-source = st.radio("Portfolio source", sources, horizontal=True, index=0 if yahoo_enabled else 1)
+if os.environ.get("TWELVE_DATA_API_KEY", "").strip():
+    market_provider = "Twelve Data"
+elif os.environ.get("RISK_APP_ENABLE_YAHOO", "1") == "1":
+    market_provider = "Yahoo Finance"
+else:
+    market_provider = None
+source = st.radio("Portfolio source", sources, horizontal=True, index=0 if market_provider else 1)
 build_portfolio = source == "Build a portfolio"
 
 st.sidebar.header("1 · Portfolio")
@@ -363,14 +386,14 @@ elif source == "Upload CSV":
             st.error(f"Could not load market data: {exc}")
     else:
         st.info("The credit risk section is available without market prices.")
-elif yahoo_enabled:
-    holdings_inputs()
+elif market_provider:
+    holdings_inputs(market_provider)
     snapshot = st.session_state.get("holdings_snapshot")
     error = st.session_state.pop("holdings_error", None)
     if error:
         st.error(f"Could not load the portfolio. {error}")
     if snapshot is not None:
-        _, _, today, positions, prices = snapshot
+        _, _, today, positions, prices, _, _ = snapshot
         try:
             returns = yahoo_returns(prices, ret_method)
         except ValueError as exc:
@@ -389,10 +412,10 @@ elif yahoo_enabled:
                 "Shares": "{:,.4f}", "Price": "${:,.2f}",
                 "Value": "${:,.2f}", "Weight": "{:.2%}",
             }), use_container_width=True)
-            st.caption("Yahoo Finance quotes may be delayed. Daily returns use adjusted closes "
+            st.caption(f"{market_provider} quotes may be delayed. Daily returns use adjusted closes "
                        "through the previous U.S. market date.")
 else:
-    st.info("Yahoo Finance search is disabled on this instance. "
+    st.info("Market-data search is disabled on this instance. "
             "Choose Demo portfolio or Upload CSV to calculate risk here.")
 
 if has_market:
