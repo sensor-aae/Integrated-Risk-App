@@ -147,7 +147,7 @@ def cached_corr(returns: pd.DataFrame, lookback: int) -> pd.DataFrame:
     return r_slice.dropna(how="any").corr()
 
 
-@st.cache_data(show_spinner=False, ttl=3600, max_entries=64)
+@st.cache_data(show_spinner=False, ttl=300, max_entries=64)
 def cached_ticker_search(query: str):
     return search_yahoo_tickers(query)
 
@@ -291,7 +291,7 @@ st.caption("Market and credit risk measurement, validation and stress testing. "
            "All calculations are performed by `risklib`; this interface only displays them.")
 
 sources = ["Build a portfolio", "Demo portfolio", "Upload CSV"]
-yahoo_enabled = os.environ.get("RISK_APP_ENABLE_YAHOO") == "1"
+yahoo_enabled = os.environ.get("RISK_APP_ENABLE_YAHOO", "1") == "1"
 source = st.radio("Portfolio source", sources, horizontal=True, index=0 if yahoo_enabled else 1)
 build_portfolio = source == "Build a portfolio"
 
@@ -392,7 +392,7 @@ elif yahoo_enabled:
             st.caption("Yahoo Finance quotes may be delayed. Daily returns use adjusted closes "
                        "through the previous U.S. market date.")
 else:
-    st.info("Ticker search uses the optional Yahoo Finance integration. "
+    st.info("Yahoo Finance search is disabled on this instance. "
             "Choose Demo portfolio or Upload CSV to calculate risk here.")
 
 if has_market:

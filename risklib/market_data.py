@@ -37,40 +37,74 @@ def yahoo_returns(prices: pd.DataFrame, method: str) -> pd.DataFrame:
     return returns
 
 
-# Yahoo exchange codes for the U.S. listings supported by the holdings workflow.
-US_EXCHANGES = frozenset({"NYQ", "NMS", "NGM", "NCM", "ASE", "PCX", "BTS", "BATS", "NAS"})
+# Search and Lookup can return different labels for the same U.S. exchange.
+US_EXCHANGES = frozenset({
+    "NYQ", "NMS", "NGM", "NCM", "ASE", "PCX", "BTS", "BATS", "NAS",
+    "NYSE", "NYSEARCA", "NYSEAMERICAN", "NYSEMKT", "AMEX", "ARCA",
+    "NASDAQ", "NASDAQGS", "NASDAQGM", "NASDAQCM", "NASDQ",
+    "NASDAQGLOBALSELECT", "NASDAQGLOBALMARKET", "NASDAQCAPITALMARKET",
+    "CBOEBZX", "CBOEBZXEXCHANGE",
+})
+
+
+def _us_exchange(*names: object) -> bool:
+    return any(
+        "".join(c for c in name.upper() if c.isalnum()) in US_EXCHANGES
+        for name in names if isinstance(name, str)
+    )
 
 
 def _yahoo():
     try:
         import yfinance as yf
     except ModuleNotFoundError as exc:
-        raise ValueError("Install the optional Yahoo Finance dependency first.") from exc
+        raise ValueError("Yahoo Finance requires yfinance. Install the app dependencies and restart.") from exc
     return yf
 
 
+def _search_matches(quotes) -> dict[str, str]:
+    matches = {}
+    for quote in quotes:
+        symbol = quote.get("symbol")
+        exchange = quote.get("exchange")
+        display_exchange = quote.get("exchDisp") or quote.get("exchangeName")
+        kind = quote.get("quoteType") or quote.get("typeDisp")
+        currency = quote.get("currency")
+        if not isinstance(symbol, str) or not symbol:
+            continue
+        if not _us_exchange(exchange, display_exchange) or str(kind).upper() not in {"EQUITY", "ETF", "STOCK"}:
+            continue
+        if isinstance(currency, str) and currency and currency.upper() != "USD":
+            continue
+        name = quote.get("longname") or quote.get("longName") or quote.get("shortname") or quote.get("shortName")
+        matches[symbol] = f"{symbol} · {name or symbol} · {display_exchange or exchange}"
+    return matches
+
+
 def search_yahoo_tickers(query: str) -> dict[str, str]:
-    """Search U.S. stock and ETF listings by ticker or issuer name."""
+    """Search Yahoo Finance for supported tickers or issuer names via yfinance."""
     query = query.strip()
     if not 1 <= len(query) <= 80:
         raise ValueError("Enter a ticker or company name up to 80 characters.")
     yf = _yahoo()
     try:
-        quotes = yf.Search(
+        results = _search_matches(yf.Search(
             query, max_results=20, news_count=0, lists_count=0,
-            timeout=8, enable_fuzzy_query=True,
-        ).quotes
-    except Exception as exc:
-        raise ValueError("Ticker search is temporarily unavailable. Try again later.") from exc
-    results = {}
-    for quote in quotes:
-        symbol = quote.get("symbol")
-        if (symbol and quote.get("exchange") in US_EXCHANGES
-                and quote.get("quoteType") in {"EQUITY", "ETF"}
-                and quote.get("currency", "USD") == "USD"):
-            name = quote.get("longname") or quote.get("shortname") or symbol
-            exchange = quote.get("exchDisp") or quote["exchange"]
-            results[symbol] = f"{symbol} · {name} · {exchange}"
+            timeout=8, enable_fuzzy_query=True, raise_errors=True,
+        ).quotes)
+    except Exception:
+        results = {}
+
+    if not results:
+        try:
+            listings = yf.Lookup(query, timeout=8, raise_errors=True).get_all(count=20)
+            results = _search_matches(listings.reset_index().fillna("").to_dict("records"))
+        except Exception as exc:
+            raise ValueError("Yahoo Finance search is temporarily unavailable. Try again shortly.") from exc
+
+    exact_symbol = query.upper()
+    if exact_symbol in results:
+        return {exact_symbol: results[exact_symbol], **results}
     return results
 
 
@@ -87,7 +121,7 @@ def latest_yahoo_quotes(tickers: tuple[str, ...]) -> pd.DataFrame:
             timestamp = pd.to_datetime(quote["regularMarketTime"], unit="s", utc=True)
         except Exception as exc:
             raise ValueError(f"Could not load the latest quote for {symbol}.") from exc
-        if (quote.get("currency") != "USD" or quote.get("exchangeName") not in US_EXCHANGES
+        if (quote.get("currency") != "USD" or not _us_exchange(quote.get("exchangeName"), quote.get("fullExchangeName"))
                 or quote.get("instrumentType") not in {"EQUITY", "ETF"}):
             raise ValueError(f"{symbol} is outside the supported U.S. stock and ETF universe.")
         if not np.isfinite(price) or price <= 0 or pd.isna(timestamp):

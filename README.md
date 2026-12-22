@@ -80,18 +80,12 @@ The app includes three market-risk workflows:
 - **Upload CSV.** Supply your own daily prices or credit exposures. The app
   reads uploads directly and does not need a bundled CSV.
 
-For personal use, enable ticker search and quotes locally:
-
-```bash
-pip install '.[yahoo]'
-export RISK_APP_ENABLE_YAHOO=1
-streamlit run app/app.py
-```
-
-The Yahoo integration is opt-in. Daily history ends on the previous U.S.
-market date and regular-session quotes may be delayed. A public or shared
-deployment needs market-data permission covering its use and display.
-See [Yahoo Finance's data terms](https://ranaroussi.github.io/yfinance/).
+The standard installation includes `yfinance`, and **Build a portfolio**
+searches Yahoo Finance by default. Set `RISK_APP_ENABLE_YAHOO=0` before
+starting Streamlit to disable Yahoo Finance access on an instance. Daily
+history ends on the previous U.S. market date, and regular-session quotes
+may be delayed. A shared or public deployment needs market-data permission
+covering its use and display. See [Yahoo Finance's data terms](https://ranaroussi.github.io/yfinance/).
 
 To reproduce every published number:
 

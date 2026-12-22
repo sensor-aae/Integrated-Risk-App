@@ -34,6 +34,38 @@ class MarketDataTests(TestCase):
         self.assertIn("Apple", matches["AAPL"])
         self.assertEqual(search.call_args.args, ("Apple",))
 
+    def test_search_uses_display_exchange_and_puts_exact_symbol_first(self):
+        results = [
+            {"symbol": "APLE", "longname": "Apple Hospitality", "exchDisp": "NYSE", "quoteType": "EQUITY"},
+            {"symbol": "AAPL", "longname": "Apple", "exchDisp": "NasdaqGS", "quoteType": "EQUITY", "currency": None},
+            {"symbol": "AAPL.NE", "exchange": "NEO", "quoteType": "EQUITY", "currency": "CAD"},
+        ]
+        search = Mock(return_value=SimpleNamespace(quotes=results))
+        with patch.dict(sys.modules, {"yfinance": SimpleNamespace(Search=search)}):
+            matches = search_yahoo_tickers("aapl")
+        self.assertEqual(list(matches), ["AAPL", "APLE"])
+
+    def test_search_uses_yahoo_lookup_when_search_endpoint_errors(self):
+        listings = pd.DataFrame(
+            {"shortName": ["Apple Inc.", "Apple CDR"], "exchange": ["NMS", "NEO"],
+             "quoteType": ["EQUITY", "EQUITY"], "currency": ["USD", "CAD"]},
+            index=pd.Index(["AAPL", "AAPL.NE"], name="symbol"),
+        )
+        lookup = Mock(return_value=SimpleNamespace(get_all=Mock(return_value=listings)))
+        yahoo = SimpleNamespace(Search=Mock(side_effect=RuntimeError("temporary error")), Lookup=lookup)
+        with patch.dict(sys.modules, {"yfinance": yahoo}):
+            self.assertEqual(search_yahoo_tickers("Apple"), {"AAPL": "AAPL · Apple Inc. · NMS"})
+        lookup.assert_called_once_with("Apple", timeout=8, raise_errors=True)
+
+    def test_search_reports_provider_failure_separately_from_no_matches(self):
+        lookup = Mock(return_value=SimpleNamespace(get_all=Mock(return_value=pd.DataFrame())))
+        yahoo = SimpleNamespace(Search=Mock(return_value=SimpleNamespace(quotes=[])), Lookup=lookup)
+        with patch.dict(sys.modules, {"yfinance": yahoo}):
+            self.assertEqual(search_yahoo_tickers("No such ticker"), {})
+            lookup.side_effect = RuntimeError("temporary error")
+            with self.assertRaisesRegex(ValueError, "temporarily unavailable"):
+                search_yahoo_tickers("No such ticker")
+
     def test_quote_uses_provider_price_and_timestamp(self):
         quote = {"regularMarketPrice": 200, "regularMarketTime": 1_800_000_000,
                  "currency": "USD", "exchangeName": "NMS", "instrumentType": "EQUITY"}
