@@ -13,7 +13,7 @@ project therefore could not reproduce a single published number, which is the
 one thing a model validator will actually try to do.
 
 Every figure in `docs/validation_results.md` is now produced by this script from
-`data/market_data.csv` and `data/credit_example.csv`. All random draws are
+`data/validation_prices.json` and `data/validation_credit.json`. All random draws are
 seeded, so the output is deterministic.
 
 Usage
@@ -39,7 +39,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from risklib.credit import compute_el_table, summarize_el          # noqa: E402
-from risklib.data import load_prices, to_returns                   # noqa: E402
+from risklib.data import to_returns                   # noqa: E402
 from risklib.market import (                                       # noqa: E402
     DEFAULT_DURATIONS,
     MarketRiskConfig,
@@ -82,7 +82,9 @@ def verdict(p: float) -> str:
 
 
 def build_report() -> str:
-    prices = load_prices(DATA / "market_data.csv")
+    prices = pd.read_json(
+        DATA / "validation_prices.json", orient="split", precise_float=True, convert_dates=["Date"],
+    ).set_index("Date")
     returns = to_returns(prices, method="log")
     tickers = list(returns.columns)
     weights = np.ones(len(tickers)) / len(tickers)
@@ -324,7 +326,7 @@ def build_report() -> str:
     # ------------------------------------------------------------------
     add("## 7. Credit — Expected Loss")
     add("")
-    cdf = pd.read_csv(DATA / "credit_example.csv")
+    cdf = pd.read_json(DATA / "validation_credit.json", orient="split", precise_float=True)
     el, seg = compute_el_table(cdf)
     grp, totals = summarize_el(el, seg)
 

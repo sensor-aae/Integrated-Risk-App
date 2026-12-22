@@ -67,25 +67,29 @@ pip install -r requirements.txt
 streamlit run app/app.py
 ```
 
-The app opens with a simulated market portfolio so visitors can immediately
-explore VaR, Expected Shortfall, backtests and stress scenarios. **Upload CSV**
-accepts a date column and one price column per instrument. For credit risk,
-upload `data/credit_example.csv`. The simulated portfolio is separate from
-the fixed inputs used for the published validation results.
+The app includes three market-risk workflows:
 
-For personal use, enable on-demand Yahoo Finance downloads locally:
+- **Build a portfolio.** Search for a U.S. stock or ETF by name or ticker, add
+  your shares and select a lookback. Latest available USD quotes determine
+  position values and weights. Completed daily adjusted closes feed VaR,
+  Expected Shortfall, backtests, stress tests and the correlation heatmap.
+  The historical comparison values the same holdings using the last common
+  close on or before the selected date and the same lookback length.
+- **Demo portfolio.** Explore the risk models using prices generated in code.
+  The credit section also offers generated demo exposures.
+- **Upload CSV.** Supply your own daily prices or credit exposures. The app
+  reads uploads directly and does not need a bundled CSV.
 
-```bash
-pip install '.[yahoo]'
-export RISK_APP_ENABLE_YAHOO=1
-streamlit run app/app.py
-```
-
-Select **Yahoo Finance**, choose U.S. stocks or ETFs and load two or five years
-of adjusted daily closes. The app excludes the current U.S. market date to
-avoid mixing partial intraday bars with completed sessions. The data source is
-off by default for hosted demos. Enable it only for uses covered by
-[Yahoo Finance's data terms](https://ranaroussi.github.io/yfinance/).
+Set the server-side environment variable `TWELVE_DATA_API_KEY` to use Twelve
+Data for search, quotes and daily history. In Codespaces, set it as a Codespaces
+secret or export it from a private terminal before starting Streamlit. On
+Render, set it in the web service environment. Keep the key out of GitHub files.
+Without a Twelve Data key, **Build a portfolio** searches Yahoo Finance. Set `RISK_APP_ENABLE_YAHOO=0` before
+starting Streamlit to disable Yahoo Finance access on an instance. Daily
+history ends on the previous U.S. market date, and regular-session quotes
+may be delayed. A shared or public deployment needs market-data permission
+covering its use and display. See [Twelve Data's business plans](https://twelvedata.com/pricing-business)
+or [Yahoo Finance's data terms](https://ranaroussi.github.io/yfinance/).
 
 To reproduce every published number:
 
@@ -104,7 +108,7 @@ import numpy as np
 from risklib.data import load_prices, to_returns
 from risklib.market import MarketRiskConfig, MarketRiskModel, backtest_var_historical
 
-returns = to_returns(load_prices("data/market_data.csv"), method="log")
+returns = to_returns(load_prices("your-prices.csv"), method="log")
 weights = np.ones(returns.shape[1]) / returns.shape[1]
 
 cfg = MarketRiskConfig(
@@ -155,7 +159,7 @@ docs/
   model_report.md                 # methodology, assumptions, limitations
   validation_results.md           # GENERATED — do not edit by hand
 tests/                            # 129 tests
-data/                             # demo market and credit data
+data/                             # frozen JSON inputs for the validation report
 ```
 
 **Design rules**

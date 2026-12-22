@@ -13,7 +13,7 @@ If a calculation is needed and does not exist, it goes in `risklib/` — not her
 which is exactly the drift this rule exists to prevent.)
 """
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import os
 from pathlib import Path
 import sys
@@ -50,11 +50,16 @@ from risklib.market import (  # noqa: E402
     var_parametric_normal_parts,
 )
 
+from risklib import twelve_data
 from risklib.market_data import (  # noqa: E402
     DEMO_BOND,
-    YAHOO_TICKERS,
+    demo_credit_exposures,
     demo_prices,
-    download_yahoo_prices,
+    historical_valuation,
+    latest_yahoo_quotes,
+    search_yahoo_tickers,
+    value_holdings,
+    yahoo_portfolio_history,
     yahoo_returns,
 )
 
@@ -95,11 +100,6 @@ def cached_load(file_bytes: bytes, ret_method: str, date_col: str):
 def cached_demo(ret_method: str):
     prices = demo_prices()
     return prices, to_returns(prices, method=ret_method)
-
-
-@st.cache_data(show_spinner=False, ttl=3600, max_entries=32)
-def cached_yahoo(tickers: tuple[str, ...], years: int, end: date):
-    return download_yahoo_prices(tickers, years, end)
 
 
 @st.cache_data(show_spinner=False)
@@ -145,7 +145,149 @@ def cached_incremental(returns: pd.DataFrame, weights_t: tuple, alpha: float,
 @st.cache_data(show_spinner=False)
 def cached_corr(returns: pd.DataFrame, lookback: int) -> pd.DataFrame:
     r_slice = returns.tail(lookback) if len(returns) >= lookback else returns
-    return r_slice.corr()
+    return r_slice.dropna(how="any").corr()
+
+
+@st.cache_data(show_spinner=False, ttl=300, max_entries=64)
+def cached_ticker_search(query: str, provider: str):
+    if provider == "Twelve Data":
+        return twelve_data.search_tickers(query)
+    return {symbol: (label, "") for symbol, label in search_yahoo_tickers(query).items()}
+
+
+@st.cache_data(show_spinner=False, ttl=60, max_entries=64)
+def cached_quotes(listings: tuple[tuple[str, str], ...], provider: str):
+    if provider == "Twelve Data":
+        return twelve_data.latest_quotes(listings)
+    return latest_yahoo_quotes(tuple(symbol for symbol, _ in listings))
+
+
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=64)
+def cached_yahoo_history(tickers: tuple[str, ...], start: date, end: date):
+    return yahoo_portfolio_history(tickers, start, end)
+
+
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=64)
+def cached_daily_closes(
+    listings: tuple[tuple[str, str], ...], start: date, end: date, provider: str, adjustment: str,
+):
+    if provider == "Twelve Data":
+        return twelve_data.daily_closes(listings, start, end, adjustment)
+    closes, adjusted = cached_yahoo_history(tuple(symbol for symbol, _ in listings), start, end)
+    return closes if adjustment == "splits" else adjusted
+
+
+def holdings_inputs(provider: str):
+    """Collect a searchable list of long positions and a market-data request."""
+    st.caption("Search U.S. stocks and ETFs. Position values and risk amounts use USD.")
+    with st.form("ticker_search"):
+        query = st.text_input("Ticker or company name", placeholder="AAPL or Apple", max_chars=80)
+        search = st.form_submit_button("Search tickers")
+    if search:
+        st.session_state["ticker_results"] = {}
+        try:
+            with st.spinner(f"Searching {provider}…"):
+                st.session_state["ticker_results"] = cached_ticker_search(query.strip(), provider)
+            if not st.session_state["ticker_results"]:
+                st.info("No matching U.S. stocks or ETFs. Try a different name or symbol.")
+        except ValueError as exc:
+            st.error(str(exc))
+
+    holdings = st.session_state.setdefault("holdings", {})
+    exchanges = st.session_state.setdefault("holding_exchanges", {})
+    matches = st.session_state.get("ticker_results", {})
+    if matches:
+        with st.form("add_holding"):
+            ticker = st.selectbox("Choose a ticker", list(matches), format_func=lambda symbol: matches[symbol][0])
+            shares = st.number_input("Shares to add", min_value=0.0001, value=1.0,
+                                     step=1.0, format="%.4f")
+            add = st.form_submit_button("Add holding")
+        if add:
+            if ticker in holdings:
+                st.info(f"{ticker} is already in your portfolio. Edit its shares below.")
+            elif len(holdings) >= 10:
+                st.info("This demo supports up to 10 holdings.")
+            else:
+                holdings[ticker] = shares
+                exchanges[ticker] = matches[ticker][1]
+                st.session_state.pop(f"shares_{ticker}", None)
+
+    with st.form("holdings_risk"):
+        selected = {}
+        for ticker in holdings:
+            label, amount, remove = st.columns([1, 2, 1])
+            label.markdown(f"**{ticker}**")
+            shares = amount.number_input(
+                f"{ticker} shares", min_value=0.0001, value=holdings[ticker],
+                step=1.0, format="%.4f", key=f"shares_{ticker}",
+            )
+            if not remove.checkbox(f"Remove {ticker}", key=f"remove_{ticker}"):
+                selected[ticker] = shares
+        months = st.selectbox("Historical lookback", [24, 12, 36, 60],
+                              format_func=lambda value: f"{value // 12} year" + ("s" if value != 12 else ""))
+        calculate = st.form_submit_button("Calculate risk", disabled=not holdings)
+    if not calculate:
+        return
+    st.session_state.pop("holdings_snapshot", None)
+    st.session_state["holdings"] = selected
+    if not selected:
+        st.rerun()
+    today = datetime.now(ZoneInfo("America/New_York")).date()
+    end = today - timedelta(days=1)
+    start = (pd.Timestamp(end) - pd.DateOffset(months=months)).date()
+    try:
+        with st.spinner("Loading quotes and daily prices…"):
+            listings = tuple((symbol, exchanges.get(symbol, "")) for symbol in selected)
+            quotes = cached_quotes(listings, provider)
+            adjusted = cached_daily_closes(listings, start, end, provider, "all")
+            positions = value_holdings(selected, quotes)
+        st.session_state["holdings_snapshot"] = (selected, months, today, positions, adjusted, listings, provider)
+    except ValueError as exc:
+        st.session_state["holdings_error"] = str(exc)
+    if len(selected) != len(holdings):
+        st.rerun()
+
+
+def show_historical_comparison(snapshot, ret_method: str, config: dict, current: dict):
+    shares, months, today, positions, _, listings, provider = snapshot
+    if not st.checkbox("Compare with an earlier date"):
+        return
+
+    st.caption("Current holdings valued on both dates. Historical values use prices "
+               "on the current share basis, adjusted for splits.")
+    end = st.date_input("Historical as-of date", value=today - timedelta(days=90),
+                        max_value=today - timedelta(days=1))
+    start = (pd.Timestamp(end) - pd.DateOffset(months=months)).date()
+    try:
+        raw = cached_daily_closes(listings, start, end, provider, "splits")
+        adjusted = cached_daily_closes(listings, start, end, provider, "all")
+        valuation_date, past_positions, past_returns = historical_valuation(
+            shares, raw, adjusted, end, ret_method,
+        )
+        past_total = float(past_positions["Value"].sum())
+        past = cached_risk(past_returns, tuple(past_positions["Weight"]), dict(config, exposure=past_total))
+    except ValueError as exc:
+        st.error(f"Could not calculate historical risk. {exc}")
+        return
+
+    total = float(positions["Value"].sum())
+    comparison = pd.DataFrame({
+        "Portfolio value (USD)": [past_total, total],
+        "VaR (USD)": [past["VaR"], current["VaR"]],
+        "VaR (% of value)": [past["VaR"] / past_total, current["VaR"] / total],
+        "ES (USD)": [past["ES"], current["ES"]],
+        "ES (% of value)": [past["ES"] / past_total, current["ES"] / total],
+        "Daily return observations": [len(past_returns), current["n_obs"]],
+    }, index=[f"Close {valuation_date:%Y-%m-%d}", "Latest available quotes"])
+    st.dataframe(comparison.style.format({
+        "Portfolio value (USD)": "${:,.2f}",
+        "VaR (USD)": "${:,.2f}", "VaR (% of value)": "{:.2%}",
+        "ES (USD)": "${:,.2f}", "ES (% of value)": "{:.2%}",
+    }), use_container_width=True)
+    var_change = (current["VaR"] / total - past["VaR"] / past_total) * 100
+    es_change = (current["ES"] / total - past["ES"] / past_total) * 100
+    st.caption(f"Change in portfolio risk · VaR {var_change:+.2f} percentage points "
+               f"· Expected Shortfall {es_change:+.2f} percentage points.")
 
 
 def pass_fail(p: float, level: float = 0.05) -> str:
@@ -166,12 +308,24 @@ st.title("Integrated Risk App")
 st.caption("Market and credit risk measurement, validation and stress testing. "
            "All calculations are performed by `risklib`; this interface only displays them.")
 
+sources = ["Build a portfolio", "Demo portfolio", "Upload CSV"]
+if os.environ.get("TWELVE_DATA_API_KEY", "").strip():
+    market_provider = "Twelve Data"
+elif os.environ.get("RISK_APP_ENABLE_YAHOO", "1") == "1":
+    market_provider = "Yahoo Finance"
+else:
+    market_provider = None
+source = st.radio("Portfolio source", sources, horizontal=True, index=0 if market_provider else 1)
+build_portfolio = source == "Build a portfolio"
+
 st.sidebar.header("1 · Portfolio")
 ret_method = st.sidebar.selectbox("Return type", ["log", "simple"], index=0)
-weights_mode = st.sidebar.selectbox("Weights", ["Equal", "Manual by column name"])
+if not build_portfolio:
+    weights_mode = st.sidebar.selectbox("Weights", ["Equal", "Manual by column name"])
 alpha = st.sidebar.slider("Confidence (α)", 0.80, 0.999, 0.99, 0.001)
 horizon = int(st.sidebar.number_input("Horizon (days)", 1, 30, 1))
-exposure = float(st.sidebar.number_input("Exposure", 0.0, 1e12, 1_000_000.0, step=1000.0))
+if not build_portfolio:
+    exposure = float(st.sidebar.number_input("Exposure", 0.0, 1e12, 1_000_000.0, step=1000.0))
 
 st.sidebar.header("2 · Method")
 method_label = st.sidebar.radio("Method", list(METHOD_LABELS), index=0)
@@ -210,14 +364,10 @@ bt_window = int(st.sidebar.number_input("Rolling window (days)", 50, 1000, 250, 
 # ===========================================================================
 
 st.markdown("### Market data")
-sources = ["Demo portfolio", "Upload CSV"]
-if os.environ.get("RISK_APP_ENABLE_YAHOO") == "1":
-    sources.append("Yahoo Finance")
-source = st.radio("Price source", sources, horizontal=True)
-
 has_market = False
 prices = returns = weights = None
 summary = None
+snapshot = None
 
 if source == "Demo portfolio":
     st.caption("Simulated daily prices for two equities and a Treasury ETF. "
@@ -236,32 +386,37 @@ elif source == "Upload CSV":
             st.error(f"Could not load market data: {exc}")
     else:
         st.info("The credit risk section is available without market prices.")
-else:
-    st.caption("Yahoo Finance · daily USD closes adjusted for splits and dividends. "
-               "History is fetched through the prior U.S. market date.")
-    with st.form("yahoo_prices"):
-        tickers = st.multiselect("U.S. stocks and ETFs", YAHOO_TICKERS, default=["AAPL", "MSFT", "TLT"])
-        years = st.selectbox("Years of daily history", [5, 2])
-        submitted = st.form_submit_button("Load prices")
-
-    if submitted:
-        st.session_state.pop("yahoo_prices_loaded", None)
-        today = datetime.now(ZoneInfo("America/New_York")).date()
-        try:
-            with st.spinner("Fetching adjusted closes…"):
-                st.session_state["yahoo_prices_loaded"] = cached_yahoo(tuple(tickers), years, today)
-        except ValueError as exc:
-            st.error(f"Could not load prices: {exc} Select Demo portfolio to continue with sample data.")
-
-    prices = st.session_state.get("yahoo_prices_loaded")
-    if prices is not None:
+elif market_provider:
+    holdings_inputs(market_provider)
+    snapshot = st.session_state.get("holdings_snapshot")
+    error = st.session_state.pop("holdings_error", None)
+    if error:
+        st.error(f"Could not load the portfolio. {error}")
+    if snapshot is not None:
+        _, _, today, positions, prices, _, _ = snapshot
         try:
             returns = yahoo_returns(prices, ret_method)
-            has_market = True
-            st.caption(f"Portfolio data through {returns.index.max():%Y-%m-%d} "
-                       f"· {', '.join(returns.columns)}")
         except ValueError as exc:
-            st.error(f"Could not calculate returns: {exc}")
+            st.error(str(exc))
+        else:
+            exposure = float(positions["Value"].sum())
+            weights = positions.loc[returns.columns, "Weight"].to_numpy()
+            has_market = True
+            display = positions.copy()
+            quote_times = display["Quote time"].dt.tz_convert(ZoneInfo("America/New_York"))
+            display["Price source"] = np.where(quote_times.dt.date < today,
+                                               "Prior session", "Latest regular-session quote")
+            display["Quote time"] = quote_times.dt.strftime("%Y-%m-%d %H:%M %Z")
+            st.metric("Portfolio value", f"USD {exposure:,.2f}")
+            st.dataframe(display.style.format({
+                "Shares": "{:,.4f}", "Price": "${:,.2f}",
+                "Value": "${:,.2f}", "Weight": "{:.2%}",
+            }), use_container_width=True)
+            st.caption(f"{market_provider} quotes may be delayed. Daily returns use adjusted closes "
+                       "through the previous U.S. market date.")
+else:
+    st.info("Market-data search is disabled on this instance. "
+            "Choose Demo portfolio or Upload CSV to calculate risk here.")
 
 if has_market:
     st.subheader("Preview")
@@ -271,9 +426,9 @@ if has_market:
     c2.metric("Return observations", len(returns))
     c2.caption(f"{returns.index.min():%Y-%m-%d} → {returns.index.max():%Y-%m-%d}")
 
-    if weights_mode == "Equal":
+    if not build_portfolio and weights_mode == "Equal":
         weights = np.ones(len(returns.columns)) / len(returns.columns)
-    else:
+    elif not build_portfolio:
         st.write("Enter weights as `TICKER=WEIGHT, TICKER=WEIGHT`. They are normalised to sum to 1.")
         manual = st.text_input("Weights", value="", placeholder="SPY=0.6, TLT=0.4")
         wdict, bad = {}, []
@@ -321,6 +476,9 @@ if has_market:
         c1, c2, c3 = st.columns(3)
         c1.metric(f"VaR @ {alpha:.1%}, {horizon}d", f"{summary['VaR']:,.0f}")
         c2.metric("Expected Shortfall", f"{summary['ES']:,.0f}")
+        if exposure > 0:
+            c1.caption(f"{summary['VaR'] / exposure:.2%} of portfolio value")
+            c2.caption(f"{summary['ES'] / exposure:.2%} of portfolio value")
         c3.metric("ES / VaR", f"{summary['ES'] / summary['VaR']:.2f}"
                   if summary["VaR"] else "—")
         st.caption("Reported as positive loss amounts. The engine enforces VaR ≥ 0 and ES ≥ VaR.")
@@ -343,6 +501,10 @@ if has_market:
                              f"AIC = {fi['aic']:,.1f}  |  BIC = {fi['bic']:,.1f}")
     except Exception as exc:
         st.error(f"Could not compute risk measures: {exc}")
+
+
+if has_market and snapshot is not None and summary is not None:
+    show_historical_comparison(snapshot, ret_method, cfg_kwargs, summary)
 
 
 # ===========================================================================
@@ -507,13 +669,26 @@ if has_market:
     tab_corr, tab_decomp = st.tabs(["Correlation", "VaR decomposition"])
 
     with tab_corr:
-        lookback = int(st.number_input("Lookback (days)", 50, 5000, 250, step=10, key="corr_lb"))
-        corr = cached_corr(returns, lookback)
-        st.plotly_chart(
-            px.imshow(corr, text_auto=".2f", color_continuous_scale="RdBu_r",
-                      zmin=-1, zmax=1, title=f"Correlation — last {lookback} days"),
-            use_container_width=True)
-        st.caption("The scale is fixed to [−1, 1] so colour is comparable across datasets.")
+        if returns.shape[1] < 2:
+            st.info("Add at least two instruments to see return correlations.")
+        else:
+            lookback = len(returns)
+            if not build_portfolio:
+                lookback = int(st.number_input(
+                    "Lookback (days)", 50, 5000, 250, step=10, key="corr_lb",
+                ))
+            common = returns.tail(lookback).dropna(how="any")
+            if len(common) < 2:
+                st.info("At least two common return dates are needed for correlation.")
+            else:
+                corr = cached_corr(common, len(common))
+                st.plotly_chart(
+                    px.imshow(corr, text_auto=".2f", color_continuous_scale="RdBu_r",
+                              zmin=-1, zmax=1, title="Pearson return correlations"),
+                    use_container_width=True,
+                )
+                st.caption(f"{len(common):,} shared return observations "
+                           f"· {common.index.min():%Y-%m-%d} to {common.index.max():%Y-%m-%d}")
 
     with tab_decomp:
         parts = cached_decomp(returns, weights_t, alpha, horizon, exposure)
@@ -789,7 +964,8 @@ st.write("Upload an exposures CSV with **PD**, **LGD** and **EAD** columns "
          "(case-insensitive, common aliases accepted). A segment, rating or grade "
          "column is detected automatically and used for grouping.")
 
-credit_file = st.file_uploader("Exposures CSV", type=["csv"], key="credit_csv")
+credit_demo = st.radio("Credit data source", ["Upload CSV", "Demo exposures"], horizontal=True) == "Demo exposures"
+credit_file = None if credit_demo else st.file_uploader("Exposures CSV", type=["csv"], key="credit_csv")
 
 with st.expander("Scenario shocks"):
     c1, c2, c3 = st.columns(3)
@@ -804,9 +980,9 @@ with st.expander("Scenario shocks"):
     st.caption("Multiplicative shocks represent proportional deterioration; additive shocks "
                "represent a uniform level shift. Regulatory narratives use both.")
 
-if credit_file is not None:
+if credit_demo or credit_file is not None:
     try:
-        cdf = pd.read_csv(credit_file)
+        cdf = demo_credit_exposures() if credit_demo else pd.read_csv(credit_file)
         df_el, seg_col = compute_el_table(
             cdf, pd_mult=float(pd_mult), pd_add_bps=float(pd_add_bps),
             lgd_mult=float(lgd_mult), lgd_add_pct=float(lgd_add_pct),

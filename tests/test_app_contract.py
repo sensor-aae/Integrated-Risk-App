@@ -19,7 +19,7 @@ import pandas as pd
 import pytest
 
 from risklib.credit import compute_el_table, summarize_el
-from risklib.data import load_prices, to_returns
+from risklib.data import to_returns
 from risklib.market import (
     DEFAULT_DURATIONS,
     MarketRiskConfig,
@@ -42,7 +42,10 @@ DATA = Path(__file__).resolve().parents[1] / "data"
 
 @pytest.fixture(scope="module")
 def market():
-    returns = to_returns(load_prices(DATA / "market_data.csv"), method="log")
+    prices = pd.read_json(
+        DATA / "validation_prices.json", orient="split", precise_float=True, convert_dates=["Date"],
+    ).set_index("Date")
+    returns = to_returns(prices, method="log")
     weights = np.ones(returns.shape[1]) / returns.shape[1]
     return returns, weights
 
@@ -60,7 +63,7 @@ def test_demo_market_data_loads(market):
 
 
 def test_demo_credit_data_loads():
-    df = pd.read_csv(DATA / "credit_example.csv")
+    df = pd.read_json(DATA / "validation_credit.json", orient="split", precise_float=True)
     out, seg = compute_el_table(df)
     assert seg is not None
     assert out["EL"].sum() > 0
@@ -223,7 +226,7 @@ def test_equity_scenario_returns_scalar(market):
 # ---------------------------------------------------------------------------
 
 def test_credit_summary_payload():
-    df = pd.read_csv(DATA / "credit_example.csv")
+    df = pd.read_json(DATA / "validation_credit.json", orient="split", precise_float=True)
     out, seg = compute_el_table(df)
     grp, totals = summarize_el(out, seg)
 
