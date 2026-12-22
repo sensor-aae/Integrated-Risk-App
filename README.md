@@ -67,8 +67,27 @@ pip install -r requirements.txt
 streamlit run app/app.py
 ```
 
-Upload `data/market_data.csv` for market risk and `data/credit_example.csv` for
-credit. To reproduce every published number:
+The app opens with a simulated market portfolio so visitors can immediately
+explore VaR, Expected Shortfall, backtests and stress scenarios. **Upload CSV**
+accepts a date column and one price column per instrument. For credit risk,
+upload `data/credit_example.csv`. The simulated portfolio is separate from
+the fixed inputs used for the published validation results.
+
+For personal use, enable on-demand Yahoo Finance downloads locally:
+
+```bash
+pip install '.[yahoo]'
+export RISK_APP_ENABLE_YAHOO=1
+streamlit run app/app.py
+```
+
+Select **Yahoo Finance**, choose U.S. stocks or ETFs and load two or five years
+of adjusted daily closes. The app excludes the current U.S. market date to
+avoid mixing partial intraday bars with completed sessions. The data source is
+off by default for hosted demos. Enable it only for uses covered by
+[Yahoo Finance's data terms](https://ranaroussi.github.io/yfinance/).
+
+To reproduce every published number:
 
 ```bash
 pip install -r requirements-dev.txt
